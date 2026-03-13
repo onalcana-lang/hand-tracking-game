@@ -1,0 +1,713 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hand Puzzle</title>
+
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+  <style>
+    body {
+      margin: 0;
+      overflow: hidden;
+      background: #0b0a08;
+      font-family: Arial, sans-serif;
+    }
+
+    video {
+      display: none;
+    }
+
+    canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      transform: scaleX(-1);
+      z-index: 1;
+    }
+
+    .hint {
+      position: absolute;
+      top: 16px;
+      left: 16px;
+      z-index: 5;
+      color: #fff5d6;
+      background: rgba(0, 0, 0, 0.45);
+      padding: 10px 14px;
+      border-radius: 12px;
+      font-size: 14px;
+      line-height: 1.45;
+      backdrop-filter: blur(4px);
+      max-width: 370px;
+    }
+  </style>
+</head>
+<body>
+  <div class="hint">
+    🤏 Сведи большой и указательный палец, чтобы взять деталь<br>
+    ✋ Перемещай рукой, чтобы двигать пазл<br>
+    ⌨️ Space — перемешать заново<br>
+    ⌨️ Enter — следующая картинка
+  </div>
+
+  <video id="vid" playsinline></video>
+  <canvas id="c"></canvas>
+
+  <script>
+    const vid = document.getElementById("vid");
+    const c = document.getElementById("c");
+    const ctx = c.getContext("2d");
+
+    const imageLibrary = [
+      "img/horse1.jpg",
+      "img/horse2.jpg",
+      "img/horse3.png"
+    ];
+
+    let currentImageIndex = 0;
+    const puzzleImg = new Image();
+
+    const puzzle = {
+      rows: 3,
+      cols: 3,
+      pieces: [],
+      boardX: 0,
+      boardY: 0,
+      boardW: 0,
+      boardH: 0,
+      pieceW: 0,
+      pieceH: 0,
+      selectedPiece: null,
+      grabOffsetX: 0,
+      grabOffsetY: 0,
+      solved: false
+    };
+
+    let smoothedX = null;
+    let smoothedY = null;
+
+    let cropRect = {
+      sx: 0,
+      sy: 0,
+      sw: 0,
+      sh: 0
+    };
+
+    function rectsOverlap(a, b, gap = 0) {
+      return !(
+        a.x + a.w + gap <= b.x ||
+        b.x + b.w + gap <= a.x ||
+        a.y + a.h + gap <= b.y ||
+        b.y + b.h + gap <= a.y
+      );
+    }
+
+    function updateImageCrop() {
+      if (!puzzleImg.width || !puzzleImg.height || !puzzle.boardW || !puzzle.boardH) return;
+
+      const imgW = puzzleImg.width;
+      const imgH = puzzleImg.height;
+      const boardRatio = puzzle.boardW / puzzle.boardH;
+      const imgRatio = imgW / imgH;
+
+      let sx = 0;
+      let sy = 0;
+      let sw = imgW;
+      let sh = imgH;
+
+      if (imgRatio > boardRatio) {
+        sh = imgH;
+        sw = imgH * boardRatio;
+        sx = (imgW - sw) / 2;
+        sy = 0;
+      } else {
+        sw = imgW;
+        sh = imgW / boardRatio;
+        sx = 0;
+        sy = (imgH - sh) / 2;
+      }
+
+      cropRect = { sx, sy, sw, sh };
+    }
+
+    function resizeCanvas() {
+      c.width = window.innerWidth;
+      c.height = window.innerHeight;
+      setupBoard();
+    }
+
+    function setupBoard() {
+      const size = Math.min(c.width, c.height) * 0.62;
+
+      puzzle.boardW = size;
+      puzzle.boardH = size;
+      puzzle.boardX = (c.width - size) / 2;
+      puzzle.boardY = (c.height - size) / 2;
+      puzzle.pieceW = puzzle.boardW / puzzle.cols;
+      puzzle.pieceH = puzzle.boardH / puzzle.rows;
+
+      for (const piece of puzzle.pieces) {
+        piece.w = puzzle.pieceW;
+        piece.h = puzzle.pieceH;
+        piece.correctX = puzzle.boardX + piece.col * puzzle.pieceW;
+        piece.correctY = puzzle.boardY + piece.row * puzzle.pieceH;
+
+        if (piece.locked) {
+          piece.x = piece.correctX;
+          piece.y = piece.correctY;
+        }
+      }
+
+      updateImageCrop();
+    }
+
+    function createPieces() {
+      puzzle.pieces = [];
+
+      for (let row = 0; row < puzzle.rows; row++) {
+        for (let col = 0; col < puzzle.cols; col++) {
+          puzzle.pieces.push({
+            row,
+            col,
+            x: 0,
+            y: 0,
+            correctX: 0,
+            correctY: 0,
+            w: puzzle.pieceW,
+            h: puzzle.pieceH,
+            locked: false
+          });
+        }
+      }
+
+      setupBoard();
+    }
+
+    function getSafeZones() {
+      const margin = 20;
+      const zones = [];
+
+      const leftW = puzzle.boardX - margin * 2;
+      const rightX = puzzle.boardX + puzzle.boardW + margin;
+      const rightW = c.width - rightX - margin;
+      const topH = puzzle.boardY - margin * 2;
+      const bottomY = puzzle.boardY + puzzle.boardH + margin;
+      const bottomH = c.height - bottomY - margin;
+
+      if (leftW >= puzzle.pieceW) {
+        zones.push({
+          x: margin,
+          y: margin,
+          w: leftW,
+          h: c.height - margin * 2
+        });
+      }
+
+      if (rightW >= puzzle.pieceW) {
+        zones.push({
+          x: rightX,
+          y: margin,
+          w: rightW,
+          h: c.height - margin * 2
+        });
+      }
+
+      if (topH >= puzzle.pieceH) {
+        zones.push({
+          x: margin,
+          y: margin,
+          w: c.width - margin * 2,
+          h: topH
+        });
+      }
+
+      if (bottomH >= puzzle.pieceH) {
+        zones.push({
+          x: margin,
+          y: bottomY,
+          w: c.width - margin * 2,
+          h: bottomH
+        });
+      }
+
+      return zones.filter(z => z.w >= puzzle.pieceW && z.h >= puzzle.pieceH);
+    }
+
+    function shuffleArray(arr) {
+      const copy = [...arr];
+      for (let i = copy.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [copy[i], copy[j]] = [copy[j], copy[i]];
+      }
+      return copy;
+    }
+
+    function buildSlotsFromZones() {
+      const zones = getSafeZones();
+      const slots = [];
+      const slotGap = 12;
+
+      for (const zone of zones) {
+        const cols = Math.max(1, Math.floor((zone.w + slotGap) / (puzzle.pieceW + slotGap)));
+        const rows = Math.max(1, Math.floor((zone.h + slotGap) / (puzzle.pieceH + slotGap)));
+
+        const totalW = cols * puzzle.pieceW + (cols - 1) * slotGap;
+        const totalH = rows * puzzle.pieceH + (rows - 1) * slotGap;
+
+        const startX = zone.x + Math.max(0, (zone.w - totalW) / 2);
+        const startY = zone.y + Math.max(0, (zone.h - totalH) / 2);
+
+        for (let r = 0; r < rows; r++) {
+          for (let col = 0; col < cols; col++) {
+            const x = startX + col * (puzzle.pieceW + slotGap);
+            const y = startY + r * (puzzle.pieceH + slotGap);
+
+            const rect = { x, y, w: puzzle.pieceW, h: puzzle.pieceH };
+            const boardRect = {
+              x: puzzle.boardX,
+              y: puzzle.boardY,
+              w: puzzle.boardW,
+              h: puzzle.boardH
+            };
+
+            if (!rectsOverlap(rect, boardRect, 0)) {
+              slots.push({ x, y });
+            }
+          }
+        }
+      }
+
+      return shuffleArray(slots);
+    }
+
+    function randomNonOverlappingPositions(count) {
+      const positions = [];
+      const margin = 20;
+      const maxAttempts = 3000;
+
+      const boardRect = {
+        x: puzzle.boardX,
+        y: puzzle.boardY,
+        w: puzzle.boardW,
+        h: puzzle.boardH
+      };
+
+      let attempts = 0;
+
+      while (positions.length < count && attempts < maxAttempts) {
+        attempts++;
+
+        const x = Math.random() * Math.max(1, c.width - puzzle.pieceW - margin * 2) + margin;
+        const y = Math.random() * Math.max(1, c.height - puzzle.pieceH - margin * 2) + margin;
+
+        const rect = { x, y, w: puzzle.pieceW, h: puzzle.pieceH };
+
+        if (rectsOverlap(rect, boardRect, 10)) continue;
+
+        let overlaps = false;
+        for (const p of positions) {
+          if (rectsOverlap(rect, { x: p.x, y: p.y, w: puzzle.pieceW, h: puzzle.pieceH }, 10)) {
+            overlaps = true;
+            break;
+          }
+        }
+
+        if (!overlaps) {
+          positions.push({ x, y });
+        }
+      }
+
+      return positions;
+    }
+
+    function shufflePieces() {
+      puzzle.selectedPiece = null;
+      puzzle.solved = false;
+
+      for (const piece of puzzle.pieces) {
+        piece.locked = false;
+      }
+
+      let positions = buildSlotsFromZones();
+
+      if (positions.length < puzzle.pieces.length) {
+        const extra = randomNonOverlappingPositions(puzzle.pieces.length - positions.length);
+        positions = positions.concat(extra);
+      }
+
+      if (positions.length < puzzle.pieces.length) {
+        positions = [];
+        const gap = 12;
+        const cols = Math.max(1, Math.floor((c.width - 40) / (puzzle.pieceW + gap)));
+        let index = 0;
+
+        for (let r = 0; r < 20 && index < puzzle.pieces.length; r++) {
+          for (let col = 0; col < cols && index < puzzle.pieces.length; col++) {
+            const x = 20 + col * (puzzle.pieceW + gap);
+            const y = 20 + r * (puzzle.pieceH + gap);
+
+            const rect = { x, y, w: puzzle.pieceW, h: puzzle.pieceH };
+            const boardRect = {
+              x: puzzle.boardX,
+              y: puzzle.boardY,
+              w: puzzle.boardW,
+              h: puzzle.boardH
+            };
+
+            if (!rectsOverlap(rect, boardRect, 0)) {
+              positions.push({ x, y });
+              index++;
+            }
+          }
+        }
+      }
+
+      positions = shuffleArray(positions);
+
+      for (let i = 0; i < puzzle.pieces.length; i++) {
+        const piece = puzzle.pieces[i];
+        const pos = positions[i];
+
+        if (pos) {
+          piece.x = pos.x;
+          piece.y = pos.y;
+        } else {
+          piece.x = 20 + (i % puzzle.cols) * (puzzle.pieceW + 10);
+          piece.y = 20 + Math.floor(i / puzzle.cols) * (puzzle.pieceH + 10);
+        }
+      }
+    }
+
+    function loadCurrentImage() {
+      puzzleImg.onload = function() {
+        createPieces();
+        resizeCanvas();
+        shufflePieces();
+        updateImageCrop();
+      };
+
+      puzzleImg.onerror = function() {
+        alert("Не удалось загрузить картинку: " + imageLibrary[currentImageIndex]);
+      };
+
+      puzzleImg.src = imageLibrary[currentImageIndex];
+    }
+
+    function getHandData(lm) {
+      const indexTip = lm[8];
+      const thumbTip = lm[4];
+
+      const rawX = indexTip.x * c.width;
+      const rawY = indexTip.y * c.height;
+
+      if (smoothedX == null) {
+        smoothedX = rawX;
+        smoothedY = rawY;
+      } else {
+        smoothedX += (rawX - smoothedX) * 0.35;
+        smoothedY += (rawY - smoothedY) * 0.35;
+      }
+
+      const dx = (indexTip.x - thumbTip.x) * c.width;
+      const dy = (indexTip.y - thumbTip.y) * c.height;
+      const pinchDistance = Math.sqrt(dx * dx + dy * dy);
+
+      return {
+        x: smoothedX,
+        y: smoothedY,
+        isPinching: pinchDistance < 45
+      };
+    }
+
+    function bringToFront(piece) {
+      const idx = puzzle.pieces.indexOf(piece);
+      if (idx !== -1) {
+        puzzle.pieces.splice(idx, 1);
+        puzzle.pieces.push(piece);
+      }
+    }
+
+    function findTopPieceAt(x, y) {
+      for (let i = puzzle.pieces.length - 1; i >= 0; i--) {
+        const p = puzzle.pieces[i];
+        if (p.locked) continue;
+
+        if (
+          x >= p.x &&
+          x <= p.x + p.w &&
+          y >= p.y &&
+          y <= p.y + p.h
+        ) {
+          return p;
+        }
+      }
+
+      let nearest = null;
+      let minDist = Infinity;
+
+      for (let i = puzzle.pieces.length - 1; i >= 0; i--) {
+        const p = puzzle.pieces[i];
+        if (p.locked) continue;
+
+        const cx = p.x + p.w / 2;
+        const cy = p.y + p.h / 2;
+        const dist = Math.hypot(x - cx, y - cy);
+
+        if (dist < minDist && dist < Math.max(p.w, p.h) * 0.7) {
+          minDist = dist;
+          nearest = p;
+        }
+      }
+
+      return nearest;
+    }
+
+    function trySnap(piece) {
+      const dist = Math.hypot(piece.x - piece.correctX, piece.y - piece.correctY);
+
+      if (dist < 35) {
+        piece.x = piece.correctX;
+        piece.y = piece.correctY;
+        piece.locked = true;
+      }
+
+      puzzle.solved = puzzle.pieces.every(p => p.locked);
+    }
+
+    function updatePuzzleControl(hand) {
+      if (hand.isPinching) {
+        if (!puzzle.selectedPiece) {
+          const picked = findTopPieceAt(hand.x, hand.y);
+
+          if (picked) {
+            puzzle.selectedPiece = picked;
+            puzzle.grabOffsetX = hand.x - picked.x;
+            puzzle.grabOffsetY = hand.y - picked.y;
+            bringToFront(picked);
+          }
+        } else {
+          puzzle.selectedPiece.x = hand.x - puzzle.grabOffsetX;
+          puzzle.selectedPiece.y = hand.y - puzzle.grabOffsetY;
+        }
+      } else {
+        if (puzzle.selectedPiece) {
+          trySnap(puzzle.selectedPiece);
+          puzzle.selectedPiece = null;
+        }
+      }
+    }
+
+    function drawBoard() {
+      ctx.save();
+
+      ctx.shadowColor = "rgba(245, 208, 97, 0.28)";
+      ctx.shadowBlur = 18;
+      ctx.strokeStyle = "rgba(245, 208, 97, 0.9)";
+      ctx.lineWidth = 4;
+      ctx.setLineDash([10, 10]);
+      ctx.strokeRect(puzzle.boardX, puzzle.boardY, puzzle.boardW, puzzle.boardH);
+      ctx.setLineDash([]);
+
+      if (puzzleImg.complete && cropRect.sw > 0 && cropRect.sh > 0) {
+        ctx.globalAlpha = 0.13;
+        ctx.drawImage(
+          puzzleImg,
+          cropRect.sx, cropRect.sy, cropRect.sw, cropRect.sh,
+          puzzle.boardX, puzzle.boardY, puzzle.boardW, puzzle.boardH
+        );
+        ctx.globalAlpha = 1;
+      }
+
+      ctx.strokeStyle = "rgba(255,255,255,0.15)";
+      ctx.lineWidth = 1;
+
+      for (let i = 1; i < puzzle.cols; i++) {
+        const x = puzzle.boardX + i * puzzle.pieceW;
+        ctx.beginPath();
+        ctx.moveTo(x, puzzle.boardY);
+        ctx.lineTo(x, puzzle.boardY + puzzle.boardH);
+        ctx.stroke();
+      }
+
+      for (let i = 1; i < puzzle.rows; i++) {
+        const y = puzzle.boardY + i * puzzle.pieceH;
+        ctx.beginPath();
+        ctx.moveTo(puzzle.boardX, y);
+        ctx.lineTo(puzzle.boardX + puzzle.boardW, y);
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    }
+
+    function drawPiece(piece) {
+      ctx.save();
+
+      ctx.shadowColor = "rgba(0,0,0,0.35)";
+      ctx.shadowBlur = 12;
+      ctx.fillStyle = "#f5d7a3";
+      ctx.strokeStyle = "rgba(255,255,255,0.25)";
+      ctx.lineWidth = 2;
+
+      ctx.beginPath();
+      ctx.roundRect(piece.x, piece.y, piece.w, piece.h, 12);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.roundRect(piece.x, piece.y, piece.w, piece.h, 12);
+      ctx.clip();
+
+      const sx = cropRect.sx + piece.col * (cropRect.sw / puzzle.cols);
+      const sy = cropRect.sy + piece.row * (cropRect.sh / puzzle.rows);
+      const sw = cropRect.sw / puzzle.cols;
+      const sh = cropRect.sh / puzzle.rows;
+
+      ctx.drawImage(
+        puzzleImg,
+        sx, sy, sw, sh,
+        piece.x, piece.y, piece.w, piece.h
+      );
+
+      if (!piece.locked) {
+        ctx.fillStyle = "rgba(255, 210, 120, 0.08)";
+        ctx.fillRect(piece.x, piece.y, piece.w, piece.h);
+      }
+
+      ctx.restore();
+    }
+
+    function drawCursor(hand) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(hand.x, hand.y, hand.isPinching ? 16 : 10, 0, Math.PI * 2);
+      ctx.fillStyle = hand.isPinching ? "#ffffff" : "rgba(245, 208, 97, 0.85)";
+      ctx.shadowColor = "#F5D061";
+      ctx.shadowBlur = 18;
+      ctx.fill();
+      ctx.restore();
+    }
+
+    function drawSolvedMessage() {
+      if (!puzzle.solved) return;
+
+      const boxW = Math.min(520, c.width - 40);
+      const boxH = 90;
+      const boxX = (c.width - boxW) / 2;
+      const boxY = c.height - 115;
+
+      // Рисуем сообщение в "раззеркаленном" виде,
+      // чтобы после CSS scaleX(-1) оно выглядело нормально
+      ctx.save();
+      ctx.translate(c.width, 0);
+      ctx.scale(-1, 1);
+
+      ctx.fillStyle = "rgba(0,0,0,0.50)";
+      ctx.beginPath();
+      ctx.roundRect(boxX, boxY, boxW, boxH, 20);
+      ctx.fill();
+
+      ctx.strokeStyle = "rgba(255, 242, 199, 0.22)";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.fillStyle = "#fff2c7";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.font = "bold 42px Arial";
+      ctx.fillText("Пазл собран!", boxX + boxW / 2, boxY + boxH / 2);
+
+      ctx.restore();
+    }
+
+    function run(res) {
+      c.width = window.innerWidth;
+      c.height = window.innerHeight;
+      setupBoard();
+
+      ctx.drawImage(res.image, 0, 0, c.width, c.height);
+      ctx.fillStyle = "rgba(10, 6, 2, 0.72)";
+      ctx.fillRect(0, 0, c.width, c.height);
+
+      drawBoard();
+
+      for (const piece of puzzle.pieces) {
+        drawPiece(piece);
+      }
+
+      if (res.multiHandLandmarks && res.multiHandLandmarks.length > 0) {
+        const lm = res.multiHandLandmarks[0];
+
+        drawConnectors(ctx, lm, HAND_CONNECTIONS, {
+          color: "rgba(245, 208, 97, 0.35)",
+          lineWidth: 2
+        });
+
+        drawLandmarks(ctx, lm, {
+          color: "#ffffff",
+          lineWidth: 1,
+          radius: 2
+        });
+
+        const hand = getHandData(lm);
+        updatePuzzleControl(hand);
+        drawCursor(hand);
+      } else {
+        puzzle.selectedPiece = null;
+        smoothedX = null;
+        smoothedY = null;
+      }
+
+      drawSolvedMessage();
+    }
+
+    window.addEventListener("resize", function() {
+      resizeCanvas();
+      if (puzzle.pieces.length) {
+        shufflePieces();
+      }
+    });
+
+    window.addEventListener("keydown", function(e) {
+      if (e.code === "Space") {
+        e.preventDefault();
+        shufflePieces();
+      }
+
+      if (e.code === "Enter") {
+        e.preventDefault();
+        currentImageIndex = (currentImageIndex + 1) % imageLibrary.length;
+        loadCurrentImage();
+      }
+    });
+
+    const h = new Hands({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+    });
+
+    h.setOptions({
+      maxNumHands: 1,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.6,
+      minTrackingConfidence: 0.6
+    });
+
+    h.onResults(run);
+
+    const cam = new Camera(vid, {
+      onFrame: async () => {
+        await h.send({ image: vid });
+      },
+      width: 1280,
+      height: 720
+    });
+
+    loadCurrentImage();
+    cam.start();
+  </script>
+</body>
+</html>
